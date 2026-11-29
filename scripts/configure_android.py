@@ -74,6 +74,75 @@ def main():
             f.write(xml)
         print("패치 완료: AndroidManifest.xml")
 
+    patch_release_signing(root)
+
+
+SIGNING_IMPORTS = "import java.util.Properties\nimport java.io.FileInputStream\n\n"
+
+SIGNING_PROPS = """
+// android/key.properties 가 있으면 고정 서명 키로 릴리스 빌드를 서명한다.
+val keystoreProperties = Properties()
+val keystorePropertiesFile = rootProject.file("key.properties")
+if (keystorePropertiesFile.exists()) {
+    keystoreProperties.load(FileInputStream(keystorePropertiesFile))
+}
+
+"""
+
+SIGNING_CONFIG = """
+    signingConfigs {
+        create("release") {
+            if (keystorePropertiesFile.exists()) {
+                keyAlias = keystoreProperties["keyAlias"] as String
+                keyPassword = keystoreProperties["keyPassword"] as String
+                storeFile = file(keystoreProperties["storeFile"] as String)
+                storePassword = keystoreProperties["storePassword"] as String
+            }
+        }
+    }
+"""
+
+DEBUG_SIGNING = 'signingConfig = signingConfigs.getByName("debug")'
+RELEASE_SIGNING = (
+    'signingConfig = if (keystorePropertiesFile.exists()) '
+    'signingConfigs.getByName("release") else signingConfigs.getByName("debug")'
+)
+
+
+def patch_release_signing(root):
+    """앱을 업데이트할 때마다 서명이 바뀌지 않도록 build.gradle.kts에 릴리스 서명 설정을 넣는다."""
+    required = os.environ.get("RELEASE_SIGNING") == "1"
+    gradle_path = os.path.join(root, "android", "app", "build.gradle.kts")
+
+    if not os.path.exists(gradle_path):
+        msg = "build.gradle.kts 를 찾지 못해 릴리스 서명 설정을 넣지 못했습니다."
+        if required:
+            raise SystemExit("오류: " + msg)
+        print("경고: " + msg)
+        return
+
+    with open(gradle_path, "r", encoding="utf-8") as f:
+        gradle = f.read()
+
+    if "keystorePropertiesFile" in gradle:
+        print("릴리스 서명 설정이 이미 있습니다.")
+        return
+
+    if "android {" not in gradle or DEBUG_SIGNING not in gradle:
+        msg = "build.gradle.kts 형식이 예상과 달라 릴리스 서명 설정을 넣지 못했습니다."
+        if required:
+            raise SystemExit("오류: " + msg)
+        print("경고: " + msg)
+        return
+
+    gradle = SIGNING_IMPORTS + gradle
+    gradle = gradle.replace("android {", SIGNING_PROPS + "android {" + SIGNING_CONFIG, 1)
+    gradle = gradle.replace(DEBUG_SIGNING, RELEASE_SIGNING)
+
+    with open(gradle_path, "w", encoding="utf-8") as f:
+        f.write(gradle)
+    print("패치 완료: build.gradle.kts (릴리스 서명)")
+
 
 if __name__ == "__main__":
     main()

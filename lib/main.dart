@@ -233,6 +233,8 @@ class _MainHomeScreenState extends State<MainHomeScreen>
   String _snapshotDate = '';
   List<int> _todayWordIds = [];
   Set<int> _todayCarryoverIds = {};
+  // 신규 단어를 다 쓴 뒤 빈자리를 채우는 '숙지 완료' 단어 (다시 보기)
+  Set<int> _todayReviewIds = {};
 
   // 복습장 탭 상태
   String _reviewFilter = 'all'; // all | learning | mastered
@@ -327,6 +329,20 @@ class _MainHomeScreenState extends State<MainHomeScreen>
       _todayCarryoverIds = ((snap['carryoverIds'] as List<dynamic>?) ?? [])
           .map((e) => e as int)
           .toSet();
+      _todayReviewIds = ((snap['reviewIds'] as List<dynamic>?) ?? [])
+          .map((e) => e as int)
+          .toSet();
+    }
+
+    // 정식(릴리스) 앱에서는 날짜 시뮬레이션을 쓰지 않으므로, 예전 버전에서 밀려난
+    // 날짜를 실제 날짜로 되돌린다. 미래 날짜로 만들어진 오늘 단어는 그대로 유지한다.
+    if (!kDebugMode && _dayOffset != 0) {
+      _dayOffset = 0;
+      final realToday = _effectiveTodayString();
+      if (_snapshotDate.compareTo(realToday) > 0) {
+        _snapshotDate = realToday;
+      }
+      await _saveAllState();
     }
 
     await _ensureDailySnapshot();
@@ -393,6 +409,20 @@ class _MainHomeScreenState extends State<MainHomeScreen>
       combined.addAll(extraCarryover);
     }
 
+    // 신규 단어까지 모두 소진되어 10개가 안 되면, 숙지 완료한 단어 중 무작위로 골라
+    // '다시 보기'로 채운다. (숙지 상태는 바꾸지 않음)
+    final reviewSet = <int>{};
+    if (combined.length < dailyQuota) {
+      final masteredWords = _allDailyWords
+          .where((w) => _getProgress(w.id).status == 'mastered')
+          .toList()
+        ..shuffle(Random());
+      for (final w in masteredWords.take(dailyQuota - combined.length)) {
+        combined.add(w);
+        reviewSet.add(w.id);
+      }
+    }
+
     final carrySet = <int>{
       for (final w in combined)
         if (_getProgress(w.id).status == 'learning') w.id,
@@ -408,6 +438,7 @@ class _MainHomeScreenState extends State<MainHomeScreen>
     _snapshotDate = today;
     _todayWordIds = combined.map((w) => w.id).toList();
     _todayCarryoverIds = carrySet;
+    _todayReviewIds = reviewSet;
     _shuffledReviewIds = null;
 
     await _saveAllState();
@@ -424,6 +455,7 @@ class _MainHomeScreenState extends State<MainHomeScreen>
       'date': _snapshotDate,
       'wordIds': _todayWordIds,
       'carryoverIds': _todayCarryoverIds.toList(),
+      'reviewIds': _todayReviewIds.toList(),
     };
     await _prefs!.setString(_kSnapshotKey, jsonEncode(snapEnc));
     await _prefs!.setInt(_kDayOffsetKey, _dayOffset);
@@ -462,6 +494,7 @@ class _MainHomeScreenState extends State<MainHomeScreen>
     _snapshotDate = '';
     _todayWordIds = [];
     _todayCarryoverIds = {};
+    _todayReviewIds = {};
     _shuffledReviewIds = null;
     await _prefs?.remove(_kProgressKey);
     await _prefs?.remove(_kSnapshotKey);
@@ -557,7 +590,7 @@ class _MainHomeScreenState extends State<MainHomeScreen>
             onPressed: _showAddWordDialog,
           ),
           PopupMenuButton<String>(
-            tooltip: '학습 설정 및 이월 테스트',
+            tooltip: '학습 설정',
             onSelected: (value) async {
               if (value == 'next_day') {
                 await _simulateNextDay();
@@ -566,10 +599,12 @@ class _MainHomeScreenState extends State<MainHomeScreen>
               }
             },
             itemBuilder: (context) => [
-              const PopupMenuItem(
-                value: 'next_day',
-                child: Text('다음 날 시뮬레이션 (+1일 이월 테스트)'),
-              ),
+              // 날짜를 강제로 넘기는 테스트 기능은 개발(디버그) 빌드에서만 보여준다.
+              if (kDebugMode)
+                const PopupMenuItem(
+                  value: 'next_day',
+                  child: Text('다음 날 시뮬레이션 (+1일 이월 테스트)'),
+                ),
               const PopupMenuItem(
                 value: 'reset',
                 child: Text('전체 학습 기록 초기화'),
@@ -647,7 +682,9 @@ class _MainHomeScreenState extends State<MainHomeScreen>
     final carryoverCount = todayWords
         .where((w) => _todayCarryoverIds.contains(w.id))
         .length;
-    final newCount = todayWords.length - carryoverCount;
+    final reviewCount =
+        todayWords.where((w) => _todayReviewIds.contains(w.id)).length;
+    final newCount = todayWords.length - carryoverCount - reviewCount;
 
     final totalUnmasteredPool = _allDailyWords
         .where((w) => _getProgress(w.id).status == 'learning')
@@ -705,9 +742,12 @@ class _MainHomeScreenState extends State<MainHomeScreen>
                 ),
                 const SizedBox(height: 10),
                 Text(
-                  queuedCarryover > 0
-                      ? '구성: 이월 복습 $carryoverCount개 (상한 $maxCarryover개) · 신규 $newCount개 · 이월 대기열 $queuedCarryover개'
-                      : '구성: 이월 복습 $carryoverCount개 · 신규 단어 $newCount개 (미숙지 단어는 내일 우선 배치)',
+                  (queuedCarryover > 0
+                          ? '구성: 이월 복습 $carryoverCount개 (상한 $maxCarryover개) · 신규 $newCount개 · 이월 대기열 $queuedCarryover개'
+                          : '구성: 이월 복습 $carryoverCount개 · 신규 단어 $newCount개 (미숙지 단어는 내일 우선 배치)') +
+                      (reviewCount > 0
+                          ? '\n신규 단어를 모두 학습해서, 외운 단어 $reviewCount개를 다시 보기로 넣었어요.'
+                          : ''),
                   style: const TextStyle(
                     color: Color(0xFFCBD5E1),
                     fontSize: 12,
@@ -727,13 +767,16 @@ class _MainHomeScreenState extends State<MainHomeScreen>
           ...List.generate(todayWords.length, (index) {
             final word = todayWords[index];
             final isCarryover = _todayCarryoverIds.contains(word.id);
+            final isReview = _todayReviewIds.contains(word.id);
             return Padding(
               padding: const EdgeInsets.only(bottom: 12),
               child: _buildWordCard(
                 word: word,
                 indexNumber: index + 1,
-                badgeLabel: isCarryover ? '이월 복습' : '신규 단어',
-                isCarryover: isCarryover,
+                badgeLabel: isReview
+                    ? '다시 보기'
+                    : (isCarryover ? '이월 복습' : '신규 단어'),
+                isCarryover: isCarryover || isReview,
               ),
             );
           }),
@@ -844,7 +887,7 @@ class _MainHomeScreenState extends State<MainHomeScreen>
                         ),
                         const SizedBox(width: 5),
                         Text(
-                          isMastered ? '숙지 완료' : '미숙지 체크',
+                          isMastered ? '외웠어요 ✓' : '외웠으면 누르기',
                           style: TextStyle(
                             fontSize: 12,
                             fontWeight: FontWeight.w700,
@@ -1318,7 +1361,7 @@ class _MainHomeScreenState extends State<MainHomeScreen>
                         : const Color(0xFF1E3A5F),
                   ),
                   onPressed: () => _toggleMastery(word.id),
-                  child: Text(isMastered ? '숙지 완료됨 (해제)' : '숙지 완료로 표시'),
+                  child: Text(isMastered ? '외웠어요 ✓ (취소)' : '외웠어요'),
                 ),
               ),
               const SizedBox(width: 8),
@@ -1453,7 +1496,7 @@ class _MainHomeScreenState extends State<MainHomeScreen>
       builder: (ctx) => AlertDialog(
         title: const Text('학습 기록 초기화'),
         content: const Text(
-          '숙지 여부 기록과 날짜 시뮬레이션 값을 모두 초기화하고 오늘의 10단어를 새로 뽑으시겠습니까? (직접 추가한 단어는 유지됩니다.)',
+          '숙지 여부 기록을 모두 지우고 오늘의 10단어를 새로 뽑을까요? (직접 추가한 단어는 그대로 남습니다.)',
         ),
         actions: [
           TextButton(

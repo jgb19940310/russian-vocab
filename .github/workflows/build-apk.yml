@@ -24,14 +24,46 @@ jobs:
           channel: 'stable'
           cache: true
 
-      - name: Scaffold Android wrapper and patch TTS manifest
+      - name: Scaffold Android wrapper and patch TTS manifest / release signing
+        env:
+          RELEASE_SIGNING: '1'
         run: python3 scripts/configure_android.py
+
+      # 저장소 Secrets에 등록된 고정 서명 키를 꺼내 둔다.
+      # 매번 같은 키로 서명해야 새 버전을 기존 앱 위에 덮어 설치할 수 있다(학습 기록 유지).
+      - name: Restore release signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "ANDROID_KEYSTORE_BASE64 secret이 없습니다." >&2
+            exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | base64 --decode > android/app/upload-keystore.jks
+          {
+            echo "storePassword=$KEYSTORE_PASSWORD"
+            echo "keyPassword=$KEYSTORE_PASSWORD"
+            echo "keyAlias=$KEY_ALIAS"
+            echo "storeFile=upload-keystore.jks"
+          } > android/key.properties
 
       - name: Install Flutter dependencies
         run: flutter pub get
 
+      # 빌드 번호를 실행 횟수로 올려서, 새 APK가 항상 '업데이트'로 인식되게 한다.
       - name: Build Release APK
-        run: flutter build apk --release
+        run: flutter build apk --release --build-number=${{ github.run_number }}
+
+      - name: Verify APK signature
+        run: |
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n 1)
+          "$APKSIGNER" verify --print-certs build/app/outputs/flutter-apk/app-release.apk | tee signer.txt
+          if grep -q "CN=Android Debug" signer.txt; then
+            echo "디버그 키로 서명되었습니다. 릴리스 서명 설정을 확인하세요." >&2
+            exit 1
+          fi
 
       - name: Upload Release APK Artifact
         uses: actions/upload-artifact@v4
