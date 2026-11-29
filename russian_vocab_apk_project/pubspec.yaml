@@ -1,0 +1,22 @@
+name: ru_vocab_daily
+description: Russian daily 10-word vocabulary learning Android app with carryover cap, flashcards, basic words, and Russian TTS.
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: '>=3.2.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  shared_preferences: ^2.5.6
+  flutter_tts: ^4.2.5
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/data/vocab_data.json
