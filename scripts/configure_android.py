@@ -84,6 +84,32 @@ def main():
         print("패치 완료: AndroidManifest.xml")
 
     patch_release_signing(root)
+    disable_lint_vital(root)
+
+
+LINT_VITAL_BLOCK = """
+// 릴리스 빌드 중 lintVital 검사가 플러그인(image_picker_android) 분석에서 도구 충돌로
+// 죽는 문제가 있어, 모든 모듈의 lintVital 작업을 끈다. (앱 동작과는 무관한 정적 검사)
+subprojects {
+    tasks.matching { it.name.startsWith("lintVital") }.configureEach {
+        enabled = false
+    }
+}
+"""
+
+
+def disable_lint_vital(root):
+    gradle_path = os.path.join(root, "android", "build.gradle.kts")
+    if not os.path.exists(gradle_path):
+        print("경고: android/build.gradle.kts 가 없어 lintVital 비활성화를 건너뜁니다.")
+        return
+    with open(gradle_path, "r", encoding="utf-8") as f:
+        gradle = f.read()
+    if "lintVital" in gradle:
+        return
+    with open(gradle_path, "a", encoding="utf-8") as f:
+        f.write(LINT_VITAL_BLOCK)
+    print("패치 완료: android/build.gradle.kts (lintVital 비활성화)")
 
 
 SIGNING_IMPORTS = "import java.util.Properties\nimport java.io.FileInputStream\n\n"
