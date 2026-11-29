@@ -70,6 +70,15 @@ def main():
                 queries_block = f"    <queries>\n{tts_intent}    </queries>\n</manifest>"
                 xml = xml.replace("</manifest>", queries_block, 1)
 
+        # 사진 스캔(Gemini 호출)에 인터넷 권한이 필요하다. 릴리스 매니페스트에는 기본으로 없음.
+        if "android.permission.INTERNET" not in xml:
+            xml = re.sub(
+                r"(<manifest[^>]*>)",
+                r'\1\n    <uses-permission android:name="android.permission.INTERNET" />',
+                xml,
+                count=1,
+            )
+
         with open(manifest_path, "w", encoding="utf-8") as f:
             f.write(xml)
         print("패치 완료: AndroidManifest.xml")

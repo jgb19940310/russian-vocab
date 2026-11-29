@@ -4,7 +4,10 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_tts/flutter_tts.dart';
+import 'package:image_picker/image_picker.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+import 'word_scan.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -219,6 +222,8 @@ class _MainHomeScreenState extends State<MainHomeScreen>
   static const String _kSnapshotKey = 'ru_vocab_snapshot_v1';
   static const String _kCustomWordsKey = 'ru_vocab_custom_words_v1';
   static const String _kDayOffsetKey = 'ru_vocab_day_offset_v1';
+  static const String _kGeminiKeyKey = 'gemini_api_key_v1';
+  static const String _kGeminiModelKey = 'gemini_model_v1';
 
   final RuTtsService _ttsService = RuTtsService();
   SharedPreferences? _prefs;
@@ -238,7 +243,7 @@ class _MainHomeScreenState extends State<MainHomeScreen>
   Set<int> _todayReviewIds = {};
 
   // 복습장 탭 상태
-  String _reviewFilter = 'all'; // all | learning | mastered
+  String _reviewFilter = 'learning'; // learning | mastered
   bool _flashcardMode = false;
   int _flashcardIndex = 0;
   bool _flashcardRevealed = false;
@@ -509,8 +514,13 @@ class _MainHomeScreenState extends State<MainHomeScreen>
     }
   }
 
-  Future<void> _addCustomWord(DailyWord word) async {
-    _allDailyWords.add(word);
+  int _nextCustomId() =>
+      max(9999, _allDailyWords.fold<int>(0, (p, e) => max(p, e.id))) + 1;
+
+  Future<void> _addCustomWord(DailyWord word) => _addCustomWords([word]);
+
+  Future<void> _addCustomWords(List<DailyWord> words) async {
+    _allDailyWords.addAll(words);
     final customOnly = _allDailyWords.where((w) => w.id >= 10000).toList();
     await _prefs?.setString(
       _kCustomWordsKey,
@@ -519,17 +529,258 @@ class _MainHomeScreenState extends State<MainHomeScreen>
     if (mounted) {
       setState(() {});
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('새 단어가 단어 풀에 추가되었습니다.')),
+        SnackBar(
+          content: Text(words.length == 1
+              ? '새 단어가 단어 풀에 추가되었습니다.'
+              : '새 단어 ${words.length}개가 단어 풀에 추가되었습니다.'),
+        ),
       );
     }
+  }
+
+  // ------------------------------------------
+  // 사진으로 단어 추가 (Gemini)
+  // ------------------------------------------
+
+  Future<void> _showInfoDialog(String title, String message) {
+    return showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(title),
+        content: Text(message),
+        actions: [
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('확인'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// API 키를 저장했으면 true
+  Future<bool> _showApiKeyDialog() async {
+    final hadKey = (_prefs?.getString(_kGeminiKeyKey) ?? '').isNotEmpty;
+    final keyCtrl =
+        TextEditingController(text: _prefs?.getString(_kGeminiKeyKey) ?? '');
+    final modelCtrl =
+        TextEditingController(text: _prefs?.getString(_kGeminiModelKey) ?? '');
+
+    final action = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Gemini API 키 설정'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                '사진 속 단어를 읽고 뜻과 예문을 만들 때 Google Gemini를 사용해요.\n\n'
+                '1. 브라우저에서 aistudio.google.com/apikey 접속\n'
+                '2. "Create API key"로 키 만들기\n'
+                '3. 만든 키를 아래에 붙여넣기\n\n'
+                '키는 이 휴대폰 안에만 저장돼요.',
+                style: TextStyle(fontSize: 13, height: 1.4),
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                controller: keyCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'API 키',
+                  hintText: 'AIza로 시작하는 키',
+                ),
+              ),
+              TextField(
+                controller: modelCtrl,
+                decoration: const InputDecoration(
+                  labelText: '모델 이름 (비워 두면 자동)',
+                  hintText: 'gemini-flash-latest',
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          if (hadKey)
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, 'delete'),
+              child: const Text('키 삭제'),
+            ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, 'cancel'),
+            child: const Text('취소'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, 'save'),
+            child: const Text('저장'),
+          ),
+        ],
+      ),
+    );
+
+    if (action == 'delete') {
+      await _prefs?.remove(_kGeminiKeyKey);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('API 키를 삭제했어요.')),
+        );
+      }
+      return false;
+    }
+    if (action != 'save') return false;
+
+    final key = keyCtrl.text.trim();
+    final model = modelCtrl.text.trim();
+    if (model.isEmpty) {
+      await _prefs?.remove(_kGeminiModelKey);
+    } else {
+      await _prefs?.setString(_kGeminiModelKey, model);
+    }
+    if (key.isEmpty) {
+      await _prefs?.remove(_kGeminiKeyKey);
+      return false;
+    }
+    await _prefs?.setString(_kGeminiKeyKey, key);
+    return true;
+  }
+
+  Future<void> _startPhotoScan() async {
+    var apiKey = _prefs?.getString(_kGeminiKeyKey) ?? '';
+    if (apiKey.isEmpty) {
+      final saved = await _showApiKeyDialog();
+      if (!saved) return;
+      apiKey = _prefs?.getString(_kGeminiKeyKey) ?? '';
+    }
+    if (!mounted || apiKey.isEmpty) return;
+
+    final source = await showModalBottomSheet<ImageSource>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const ListTile(
+              title: Text('인쇄된 러시아어 글자를 찍어 주세요'),
+              subtitle: Text('손글씨는 인식하지 않아요. 글자가 선명하고 반듯하게 나오게 찍어 주세요.'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.photo_camera),
+              title: const Text('카메라로 찍기'),
+              onTap: () => Navigator.pop(ctx, ImageSource.camera),
+            ),
+            ListTile(
+              leading: const Icon(Icons.photo_library),
+              title: const Text('갤러리에서 고르기'),
+              onTap: () => Navigator.pop(ctx, ImageSource.gallery),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (source == null || !mounted) return;
+
+    XFile? file;
+    try {
+      file = await ImagePicker().pickImage(
+        source: source,
+        maxWidth: 2000,
+        maxHeight: 2000,
+        imageQuality: 85,
+      );
+    } catch (e) {
+      if (mounted) await _showInfoDialog('사진을 가져오지 못했어요', '$e');
+      return;
+    }
+    if (file == null || !mounted) return;
+
+    final bytes = await file.readAsBytes();
+    final mimeType =
+        file.path.toLowerCase().endsWith('.png') ? 'image/png' : 'image/jpeg';
+    if (!mounted) return;
+
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => const PopScope(
+        canPop: false,
+        child: AlertDialog(
+          content: Row(
+            children: [
+              CircularProgressIndicator(),
+              SizedBox(width: 16),
+              Expanded(child: Text('사진 속 단어를 분석하고 있어요...')),
+            ],
+          ),
+        ),
+      ),
+    );
+
+    ScanResult? result;
+    String? error;
+    try {
+      result = await GeminiWordScanner(
+        apiKey: apiKey,
+        preferredModel: _prefs?.getString(_kGeminiModelKey),
+      ).scan(bytes, mimeType);
+    } on GeminiScanException catch (e) {
+      error = e.message;
+    } catch (e) {
+      error = '알 수 없는 오류가 났어요: $e';
+    }
+
+    if (!mounted) return;
+    Navigator.of(context, rootNavigator: true).pop(); // 분석 중 창 닫기
+
+    if (error != null) {
+      await _showInfoDialog('단어를 가져오지 못했어요', error);
+      return;
+    }
+    if (result == null || result.words.isEmpty) {
+      await _showInfoDialog(
+        '찾은 단어가 없어요',
+        (result?.message.isNotEmpty ?? false)
+            ? result!.message
+            : '인쇄된 러시아어 글자가 잘 보이도록 다시 찍어 주세요.',
+      );
+      return;
+    }
+
+    final existing =
+        _allDailyWords.map((w) => w.wordTts.trim().toLowerCase()).toSet();
+    final selected = await Navigator.of(context).push<List<ScannedWord>>(
+      MaterialPageRoute(
+        builder: (_) => ScanReviewPage(
+          words: result!.words,
+          existingPlain: existing,
+          message: result.message,
+        ),
+      ),
+    );
+    if (selected == null || selected.isEmpty) return;
+
+    var nextId = _nextCustomId();
+    final newWords = selected.map((s) {
+      return DailyWord(
+        id: nextId++,
+        pos: s.pos,
+        wordDisplay: s.wordDisplay,
+        wordTts: s.wordDisplay.replaceAll('́', ''),
+        pronunciation: s.pronunciation,
+        meaning: s.meaning,
+        grammarNote: s.grammarNote,
+        exampleDisplay: s.exampleDisplay,
+        exampleTts: s.exampleDisplay.replaceAll('́', ''),
+        exampleKo: s.exampleKo,
+      );
+    }).toList();
+    await _addCustomWords(newWords);
   }
 
   List<DailyWord> _getExposedWordsFiltered() {
     final exposed = _allDailyWords.where((w) {
       final st = _getProgress(w.id).status;
-      if (st == 'unseen') return false;
-      if (_reviewFilter == 'learning' && st != 'learning') return false;
-      if (_reviewFilter == 'mastered' && st != 'mastered') return false;
+      if (st != _reviewFilter) return false;
       if (_reviewQuery.trim().isNotEmpty) {
         final q = _reviewQuery.trim().toLowerCase();
         final matchRu = w.wordTts.toLowerCase().contains(q) ||
@@ -586,6 +837,11 @@ class _MainHomeScreenState extends State<MainHomeScreen>
         ),
         actions: [
           IconButton(
+            tooltip: '사진으로 단어 추가',
+            icon: const Icon(Icons.document_scanner_outlined),
+            onPressed: _startPhotoScan,
+          ),
+          IconButton(
             tooltip: '새 단어 직접 추가',
             icon: const Icon(Icons.add_circle_outline),
             onPressed: _showAddWordDialog,
@@ -597,9 +853,15 @@ class _MainHomeScreenState extends State<MainHomeScreen>
                 await _simulateNextDay();
               } else if (value == 'reset') {
                 _confirmResetDialog();
+              } else if (value == 'api_key') {
+                await _showApiKeyDialog();
               }
             },
             itemBuilder: (context) => [
+              const PopupMenuItem(
+                value: 'api_key',
+                child: Text('Gemini API 키 설정 (사진 스캔용)'),
+              ),
               // 날짜를 강제로 넘기는 테스트 기능은 개발(디버그) 빌드에서만 보여준다.
               if (kDebugMode)
                 const PopupMenuItem(
@@ -1096,8 +1358,6 @@ class _MainHomeScreenState extends State<MainHomeScreen>
                 scrollDirection: Axis.horizontal,
                 child: Row(
                   children: [
-                    _buildFilterChip('all', '전체 노출 단어 (${allExposed.length})'),
-                    const SizedBox(width: 8),
                     _buildFilterChip('learning', '미숙지 ($learningCount)'),
                     const SizedBox(width: 8),
                     _buildFilterChip('mastered', '숙지 완료 ($masteredCount)'),
@@ -1596,11 +1856,7 @@ class _MainHomeScreenState extends State<MainHomeScreen>
               if (wDisp.isEmpty || mText.isEmpty || exRu.isEmpty || exKo.isEmpty) {
                 return;
               }
-              final nextId = max(
-                    9999,
-                    _allDailyWords.fold<int>(0, (p, e) => max(p, e.id)),
-                  ) +
-                  1;
+              final nextId = _nextCustomId();
               final newWord = DailyWord(
                 id: nextId,
                 pos: posCtrl.text.trim().isEmpty ? '단어' : posCtrl.text.trim(),
